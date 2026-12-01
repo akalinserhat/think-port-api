@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 from app.services.document_parsers.base import IDocumentParser
 
 
@@ -24,6 +24,10 @@ class PdfDocumentParser(IDocumentParser):
         return super().can_parse(filename, raw_bytes) or raw_bytes[:5] == b"%PDF-"
 
     def parse_to_markdown(self, filename: str, raw_bytes: bytes) -> str:
+        fitz_md = self._extract_via_pymupdf(raw_bytes)
+        if fitz_md and fitz_md.strip():
+            return fitz_md.strip()
+
         try:
             import pypdf  # type: ignore
 
@@ -38,26 +42,118 @@ class PdfDocumentParser(IDocumentParser):
         except Exception:
             pass
 
-        try:
-            import fitz  # type: ignore
-
-            doc = fitz.open(stream=raw_bytes, filetype="pdf")
-            pages = []
-            for idx, page in enumerate(doc, 1):
-                txt = (page.get_text("text") or "").strip()
-                if txt:
-                    pages.append(f"## Sayfa {idx}\n\n{txt}")
-            if pages:
-                return "\n\n".join(pages)
-        except Exception:
-            pass
-
         if sys.platform == "darwin":
             pdfkit_text = self._extract_via_macos_pdfkit(raw_bytes)
             if pdfkit_text and pdfkit_text.strip():
                 return pdfkit_text.strip()
 
         return self._extract_from_pdf_streams(raw_bytes)
+
+    @classmethod
+    def _extract_via_pymupdf(cls, raw_bytes: bytes) -> str:
+        try:
+            import pymupdf as fitz  # type: ignore
+        except Exception:
+            try:
+                import fitz  # type: ignore
+            except Exception:
+                return ""
+
+        try:
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            pages: List[str] = []
+
+            for idx, page in enumerate(doc, 1):
+                items: List[Tuple[float, float, str]] = []
+                table_rects: List[fitz.Rect] = []
+
+                try:
+                    found = page.find_tables()
+                    tables = getattr(found, "tables", None) or []
+                except Exception:
+                    tables = []
+
+                for tbl in tables:
+                    bbox = getattr(tbl, "bbox", None)
+                    if not bbox:
+                        continue
+                    rect = fitz.Rect(bbox)
+                    try:
+                        rows = tbl.extract() or []
+                    except Exception:
+                        rows = []
+                    md_table = cls._format_markdown_table(rows)
+                    if md_table:
+                        table_rects.append(rect)
+                        items.append((rect.y0, rect.x0, md_table))
+
+                for block in page.get_text("blocks") or []:
+                    if len(block) < 7 or block[6] != 0:
+                        continue
+                    b_rect = fitz.Rect(block[:4])
+                    b_text = (block[4] or "").strip()
+                    if not b_text:
+                        continue
+                    if cls._overlaps_any_rect(b_rect, table_rects):
+                        continue
+                    items.append((b_rect.y0, b_rect.x0, b_text))
+
+                items.sort(key=lambda item: (round(item[0], 1), round(item[1], 1)))
+                page_body = "\n\n".join(part for _, _, part in items if part.strip())
+                if not page_body:
+                    raw_page_text = page.get_text("text")
+                    page_body = raw_page_text.strip() if isinstance(raw_page_text, str) else ""
+
+                if page_body:
+                    pages.append(f"## Sayfa {idx}\n\n{page_body}")
+
+            return "\n\n".join(pages)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _overlaps_any_rect(target: Any, rects: Sequence[Any]) -> bool:
+        for rect in rects:
+            inter = target & rect
+            if inter.is_empty:
+                continue
+            target_area = max(target.get_area(), 1e-6)
+            if (inter.get_area() / target_area) >= 0.45:
+                return True
+        return False
+
+    @staticmethod
+    def _format_markdown_table(rows: List[List[object]]) -> str:
+        cleaned_rows: List[List[str]] = []
+        max_cols = 0
+
+        for row in rows:
+            if not row:
+                continue
+            cells = [
+                " ".join(str(cell or "").split()).replace("|", "\\|")
+                for cell in row
+            ]
+            if any(cells):
+                max_cols = max(max_cols, len(cells))
+                cleaned_rows.append(cells)
+
+        if not cleaned_rows or max_cols == 0:
+            return ""
+
+        normalized = [
+            row + [""] * (max_cols - len(row))
+            for row in cleaned_rows
+        ]
+        header = normalized[0]
+        separator = ["---"] * max_cols
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "| " + " | ".join(separator) + " |",
+        ]
+        for row in normalized[1:]:
+            lines.append("| " + " | ".join(row) + " |")
+        return "\n".join(lines)
 
     @staticmethod
     def _extract_via_macos_pdfkit(raw_bytes: bytes) -> str:

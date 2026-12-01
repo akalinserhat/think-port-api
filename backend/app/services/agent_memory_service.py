@@ -1154,12 +1154,12 @@ class AgentMemoryService:
             if ln.strip() and not ln.strip().startswith("```")
         ]
         if table_lines:
-            # Yalnızca CSV meta yorum satırları (# KEY=VALUE) kabul edilir; Markdown başlıkları (# Başlık, ##, ###) CSV değildir.
+            # Yalnızca gerçek CSV meta yorum satırları (#META;..., #TABLOLAR;..., #ANAHTAR=DEGER) kabul edilir;
+            # Markdown H1 başlıkları ('# P = NP Problemi...', '# Başlık', '## ...') kesinlikle CSV değildir.
             first_ln = table_lines[0]
-            starts_with_meta = (
-                first_ln.startswith("#")
+            starts_with_meta = bool(
+                re.match(r"^#[A-ZÇĞİÖŞÜ0-9_]{2,}(?:[;=:]|\s*=\s*\S+$)", first_ln)
                 and not first_ln.startswith("##")
-                and "=" in first_ln
                 and not first_ln.rstrip().endswith("?")
             )
             semicolon_line_count = sum(1 for ln in table_lines if ";" in ln)
@@ -1674,12 +1674,23 @@ class AgentMemoryService:
                 f"2) JSON yarıda kesildiyse veya belgedeki talep edilen kayıtlar eksikse `is_complete=false` ile çağır ve `continuation_prompt` içinde birincil modele önceki kısmı tekrarlamadan tam olarak kaldığı karakterden/elemandan itibaren nasıl devam edip JSON'u kapatması gerektiğini net biçimde belirt."
             )
         else:
+            # Pollinations 16.000 karakter sınırında HTTP 413 yememek için uzun düz metinlerde baş+son pencere gönder
+            obs_primary_view = (
+                f"{primary_content[:2500]}\n\n... [ORTA BÖLÜM KISALTILDI ({len(primary_content)} krk)] ...\n\n{primary_content[-3500:]}"
+                if len(primary_content) > 6500
+                else primary_content
+            )
+            obs_user_view = (
+                f"{combined_user_context[:3500]}\n... [KISALTILDI]"
+                if len(combined_user_context) > 3500
+                else combined_user_context
+            )
             inspection_payload = (
                 f"[DENETİM TİPİ]: Genel Metin / Markdown / Kod Yanıtı (content)\n"
                 f"[YAPISAL KESİLME / TOKEN SINIRI KESİLMESİ VAR MI]: {is_json_truncated}\n"
                 f"[SON ÜRETİLEN BÖLÜM]: {cut_off_tail or (primary_content[-350:] if primary_content else '-')}\n\n"
-                f"[ŞU ANA KADAR ÜRETİLEN METİN]:\n{primary_content}\n\n"
-                f"[KULLANICI İSTEMİ VE EKLİ BELGE İÇERİĞİ]:\n{combined_user_context}\n\n"
+                f"[ŞU ANA KADAR ÜRETİLEN METİN]:\n{obs_primary_view}\n\n"
+                f"[KULLANICI İSTEMİ VE EKLİ BELGE İÇERİĞİ]:\n{obs_user_view}\n\n"
                 f"[GÖZLEMCİ GÖREVİ — METİN/KOD TAMAMLAMA DENETİMİ]:\n"
                 f"1) Yanıt kullanıcının talebini eksiksiz karşılıyorsa ve yarım kalan cümle/kod bloğu yoksa `observer_continue_generation` aracını `is_complete=true` ve `continuation_prompt=\"\"` ile çağır.\n"
                 f"2) Yanıt token sınırı nedeniyle yarıda kesildiyse veya eksikse `is_complete=false` ile çağır ve `continuation_prompt` içine önceki metni tekrarlamadan tam olarak kaldığı ifadeden devam etmesini sağlayan net devam yönergesini yaz."
@@ -1816,7 +1827,14 @@ class AgentMemoryService:
                             f"cont_len={len(cont_prompt)} | existing_rows={len(csv_lines)}"
                         )
                         is_complete = False
-                is_physically_incomplete = is_json_truncated
+                hard_physical_cut = cut_off_tail in (
+                    "finish_reason_length",
+                    "unclosed_code_fence",
+                    "unclosed_json_structure",
+                )
+                is_physically_incomplete = is_json_truncated and (
+                    effective_mode in ("json", "csv", "tool_calls") or hard_physical_cut
+                )
                 if is_physically_incomplete and is_complete:
                     gateway_logger.info(
                         f"OBSERVER_TRUNCATION_OVERRIDE | mode={effective_mode} | "
@@ -1866,7 +1884,19 @@ class AgentMemoryService:
                 )
 
         # Yapısal kesilme varsa veritabanındaki GOZLEMCI_AJAN devam kuralıyla devam ettir
-        if is_json_truncated:
+        hard_physical_cut = cut_off_tail in (
+            "finish_reason_length",
+            "unclosed_code_fence",
+            "unclosed_json_structure",
+        )
+        if is_json_truncated and (effective_mode in ("json", "csv", "tool_calls") or hard_physical_cut):
+            if effective_mode == "text":
+                tail_view = (primary_content[-240:] if primary_content else "").strip()
+                text_fallback = (
+                    "Önceki metin/kod yanıtı yarım kaldı. Önceki bölümleri tekrarlamadan tam olarak kaldığın "
+                    f"noktadan devam ederek yanıtı eksiksiz tamamla.\n\n{tail_view}"
+                ).strip()
+                return (True, "truncated_output_fallback", text_fallback, False)
             last_item_str = ""
             if salvaged_tool_args is not None:
                 last_items = self.extract_last_array_items(salvaged_tool_args, 2)

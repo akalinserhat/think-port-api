@@ -97,6 +97,11 @@ class ChatGptWebModel(BaseWebBrowserModel):
         return 16384
 
     @property
+    def max_prompt_chars(self) -> Optional[int]:
+        """ChatGPT Web arayüzünde güvenli tek seferlik istem karakter sınırı."""
+        return 12000
+
+    @property
     def web_model(self) -> Optional[str]:
         return "chatgpt-web"
 

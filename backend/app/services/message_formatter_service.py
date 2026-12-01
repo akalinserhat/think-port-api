@@ -91,6 +91,67 @@ class MessageFormatterService:
         """
         return [dict(m) for m in openai_messages]
 
+    @staticmethod
+    def split_prompt_into_chunks(
+        prompt: str,
+        max_chars: Optional[int],
+    ) -> List[str]:
+        """
+        Modelin `max_prompt_chars` sınırı tanımlıysa ve `prompt` bu sınırı aşıyorsa,
+        istem metnini paragraf/satır sınırlarını koruyarak parçalara böler.
+        Ara parçalara "Bu prompt'a cevap verme. Cevap vermek için en son prompt'u bekle x/y",
+        son parçaya ise tamamlanma yönergesi enjekte eder.
+        """
+        if not prompt or not max_chars or max_chars <= 0 or len(prompt) <= max_chars:
+            return [prompt]
+
+        reserve = 140 if max_chars >= 300 else max(40, max_chars // 3)
+        body_limit = max(60, max_chars - reserve)
+
+        raw_chunks: List[str] = []
+        pos = 0
+        total_len = len(prompt)
+
+        while pos < total_len:
+            end = min(pos + body_limit, total_len)
+            if end < total_len:
+                split_at = -1
+                para_idx = prompt.rfind("\n\n", pos, end)
+                if para_idx != -1 and (para_idx - pos) >= int(body_limit * 0.45):
+                    split_at = para_idx + 2
+                else:
+                    line_idx = prompt.rfind("\n", pos, end)
+                    if line_idx != -1 and (line_idx - pos) >= int(body_limit * 0.35):
+                        split_at = line_idx + 1
+                    else:
+                        space_idx = prompt.rfind(" ", pos, end)
+                        if space_idx != -1 and (space_idx - pos) >= int(body_limit * 0.35):
+                            split_at = space_idx + 1
+                if split_at > pos:
+                    end = split_at
+
+            chunk_body = prompt[pos:end].strip()
+            if chunk_body:
+                raw_chunks.append(chunk_body)
+            pos = end
+
+        if len(raw_chunks) <= 1:
+            return [prompt]
+
+        total_parts = len(raw_chunks)
+        formatted_chunks: List[str] = []
+        for idx, body in enumerate(raw_chunks, start=1):
+            if idx < total_parts:
+                formatted_chunks.append(
+                    f"{body}\n\n---\nBu prompt'a cevap verme. Cevap vermek için en son prompt'u bekle {idx}/{total_parts}"
+                )
+            else:
+                formatted_chunks.append(
+                    f"{body}\n\n---\nTüm parçalar tamamlandı ({total_parts}/{total_parts}). "
+                    f"Şimdi yukarıdaki tüm parçaları bir bütün olarak değerlendirip yanıtını ver."
+                )
+        return formatted_chunks
+
     @classmethod
     def extract_thinking_and_clean_content(cls, raw_text: str) -> Tuple[str, str]:
         """
@@ -549,9 +610,9 @@ class MessageFormatterService:
         """Mesaj geçmişindeki son kullanıcı istemini (prompt) bulur."""
         for msg in reversed(text_only_messages):
             if msg.get("role") == "user" and msg.get("content"):
-                return str(msg["content"])
+                return msg["content"]
         if text_only_messages:
-            return str(text_only_messages[-1].get("content", ""))
+            return text_only_messages[-1].get("content", "")
         return ""
 
     @classmethod

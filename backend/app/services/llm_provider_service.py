@@ -192,6 +192,105 @@ class LlmProviderService:
     Her metot yalnızca tek bir protokol veya akış adımıyla ilgilenir.
     """
 
+    @staticmethod
+    def _resolve_max_prompt_chars(model_id_or_alias: str) -> Optional[int]:
+        """Kayıtlı model tanımından `max_prompt_chars` sınırını okur; yoksa None döner."""
+        if not model_id_or_alias:
+            return None
+        model_obj = model_registry.get(model_id_or_alias)
+        if model_obj is None:
+            return None
+        val = getattr(model_obj, "max_prompt_chars", None)
+        return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+
+    @staticmethod
+    def _extract_user_text_from_msg(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    txt = str(item.get("text") or "")
+                    if txt:
+                        parts.append(txt)
+            return "\n\n".join(parts)
+        return str(content or "")
+
+    def _run_chunked_api_turns(
+        self,
+        model_id_or_alias: str,
+        openai_messages: List[Dict[str, Any]],
+        on_delta: Callable[[str], None],
+        single_turn_fn: Callable[[List[Dict[str, Any]], Callable[[str], None], bool], bool],
+        on_reasoning: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """
+        Modelin `max_prompt_chars` sınırı tanımlıysa ve son kullanıcı mesajı bu sınırı aşıyorsa,
+        mesajı `split_prompt_into_chunks` ile parçalara böler; ara parçaları sessizce
+        (delta/tool çağrısı bastırılarak) modele gönderir, son parçada gerçek yanıtı akıtır.
+        `single_turn_fn(messages, delta_cb, is_final_turn)` imzasını bekler.
+        """
+        max_chars = self._resolve_max_prompt_chars(model_id_or_alias)
+        if not max_chars or not openai_messages:
+            return single_turn_fn(openai_messages, on_delta, True)
+
+        last_user_idx = -1
+        for idx in range(len(openai_messages) - 1, -1, -1):
+            if str(openai_messages[idx].get("role") or "").lower() == "user":
+                last_user_idx = idx
+                break
+
+        if last_user_idx == -1:
+            return single_turn_fn(openai_messages, on_delta, True)
+
+        last_user_msg = openai_messages[last_user_idx]
+        user_text = self._extract_user_text_from_msg(last_user_msg.get("content"))
+        chunks = MessageFormatterService.split_prompt_into_chunks(user_text, max_chars)
+        if len(chunks) <= 1:
+            return single_turn_fn(openai_messages, on_delta, True)
+
+        total_chunks = len(chunks)
+        gateway_logger.info(
+            f"Model '{model_id_or_alias}' için uzun istem parçalara ayrıldı: "
+            f"{len(user_text)} karakter -> {total_chunks} parça (limit={max_chars})"
+        )
+
+        # Son user mesajına kadar olan geçmişi baz al (son user mesajından sonra mesaj varsa koru)
+        prefix_messages = [dict(m) for m in openai_messages[:last_user_idx]]
+        suffix_messages = [dict(m) for m in openai_messages[last_user_idx + 1 :]]
+        rolling_history = list(prefix_messages)
+
+        for idx, chunk_text in enumerate(chunks, start=1):
+            is_final = idx == total_chunks
+            if on_reasoning:
+                on_reasoning(f"📄 Uzun istem parçalanarak gönderiliyor ({idx}/{total_chunks})...\n")
+
+            if is_final:
+                final_user_msg = dict(last_user_msg)
+                if isinstance(last_user_msg.get("content"), list):
+                    # Multimodal ise görsel parçalarını koru, metni son parça ile değiştir
+                    non_text_parts = [
+                        p for p in last_user_msg["content"]
+                        if not (isinstance(p, dict) and p.get("type") == "text")
+                    ]
+                    final_user_msg["content"] = [{"type": "text", "text": chunk_text}] + non_text_parts
+                else:
+                    final_user_msg["content"] = chunk_text
+                final_messages = rolling_history + [final_user_msg] + suffix_messages
+                return single_turn_fn(final_messages, on_delta, True)
+
+            ack_chunks: List[str] = []
+            turn_messages = rolling_history + [{"role": "user", "content": chunk_text}]
+            ok = single_turn_fn(turn_messages, ack_chunks.append, False)
+            if not ok:
+                return False
+            ack_text = "".join(ack_chunks).strip() or "Anlaşıldı, sonraki parçayı bekliyorum."
+            rolling_history.append({"role": "user", "content": chunk_text})
+            rolling_history.append({"role": "assistant", "content": ack_text})
+
+        return False
+
     def stream_from_ollama(
         self,
         target_model: str,
@@ -207,53 +306,66 @@ class LlmProviderService:
         on_finish_reason: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """Yerel Ollama /v1/chat/completions uç noktasından gerçek zamanlı SSE akışı okur."""
-        t0 = time.perf_counter()
-        conn = http.client.HTTPConnection(
-            settings.ollama_host,
-            settings.ollama_port,
-            timeout=settings.ollama_timeout_sec,
-        )
-        try:
-            payload = self._build_stream_payload(
-                target_model,
-                openai_messages,
-                response_format=response_format,
-                temperature=temperature,
-                tools=tools,
-                tool_choice=tool_choice,
-                max_tokens=max_tokens,
+        def _single_ollama_turn(
+            turn_messages: List[Dict[str, Any]],
+            turn_delta: Callable[[str], None],
+            is_final_turn: bool,
+        ) -> bool:
+            t0 = time.perf_counter()
+            conn = http.client.HTTPConnection(
+                settings.ollama_host,
+                settings.ollama_port,
+                timeout=settings.ollama_timeout_sec,
             )
-            conn.request(
-                "POST",
-                "/v1/chat/completions",
-                body=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            resp = conn.getresponse()
-            if resp.status != 200:
-                gateway_logger.warning(
-                    f"Ollama upstream HTTP {resp.status} döndü | model={target_model}"
+            try:
+                payload = self._build_stream_payload(
+                    target_model,
+                    turn_messages,
+                    response_format=response_format if is_final_turn else None,
+                    temperature=temperature,
+                    tools=tools if is_final_turn else None,
+                    tool_choice=tool_choice if is_final_turn else None,
+                    max_tokens=max_tokens,
                 )
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    gateway_logger.warning(
+                        f"Ollama upstream HTTP {resp.status} döndü | model={target_model}"
+                    )
+                    return False
+                ok = self._consume_sse_or_json(
+                    resp,
+                    self._extract_ollama_delta,
+                    turn_delta,
+                    max_duration_sec=float(settings.ollama_timeout_sec),
+                    on_tool_calls=on_tool_calls if is_final_turn else None,
+                    on_reasoning=on_reasoning if is_final_turn else None,
+                    on_finish_reason=on_finish_reason if is_final_turn else None,
+                )
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                gateway_logger.info(
+                    f"Ollama akışı tamamlandı | model={target_model} | ok={ok} | süre={elapsed_ms}ms"
+                )
+                return ok
+            except Exception as exc:
+                gateway_logger.warning(f"Ollama bağlantı hatası | model={target_model} | hata={exc}")
                 return False
-            ok = self._consume_sse_or_json(
-                resp,
-                self._extract_ollama_delta,
-                on_delta,
-                max_duration_sec=float(settings.ollama_timeout_sec),
-                on_tool_calls=on_tool_calls,
-                on_reasoning=on_reasoning,
-                on_finish_reason=on_finish_reason,
-            )
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            gateway_logger.info(
-                f"Ollama akışı tamamlandı | model={target_model} | ok={ok} | süre={elapsed_ms}ms"
-            )
-            return ok
-        except Exception as exc:
-            gateway_logger.warning(f"Ollama bağlantı hatası | model={target_model} | hata={exc}")
-            return False
-        finally:
-            conn.close()
+            finally:
+                conn.close()
+
+        return self._run_chunked_api_turns(
+            model_id_or_alias=target_model,
+            openai_messages=openai_messages,
+            on_delta=on_delta,
+            single_turn_fn=_single_ollama_turn,
+            on_reasoning=on_reasoning,
+        )
 
     def stream_from_pollinations_web(
         self,
@@ -303,37 +415,50 @@ class LlmProviderService:
             else enriched_messages
         )
 
-        if self._try_pollinations_openai_endpoint(
-            target_upstream,
-            effective_messages,
-            on_delta,
-            requested_model_id,
-            response_format=response_format,
-            temperature=temperature,
-            tools=tools,
-            tool_choice=tool_choice,
-            on_tool_calls=on_tool_calls,
+        def _single_pollinations_turn(
+            turn_messages: List[Dict[str, Any]],
+            turn_delta: Callable[[str], None],
+            is_final_turn: bool,
+        ) -> bool:
+            if self._try_pollinations_openai_endpoint(
+                target_upstream,
+                turn_messages,
+                turn_delta,
+                requested_model_id,
+                response_format=response_format if is_final_turn else None,
+                temperature=temperature,
+                tools=tools if is_final_turn else None,
+                tool_choice=tool_choice if is_final_turn else None,
+                on_tool_calls=on_tool_calls if is_final_turn else None,
+                on_reasoning=on_reasoning if is_final_turn else None,
+                max_tokens=max_tokens,
+                on_finish_reason=on_finish_reason if is_final_turn else None,
+                preferred_proxy=preferred_proxy,
+                on_proxy_used=on_proxy_used,
+                reasoning_effort=reasoning_effort,
+            ):
+                return True
+
+            if tools and is_final_turn:
+                return False
+
+            return self._try_pollinations_root_endpoint(
+                target_upstream,
+                turn_messages,
+                turn_delta,
+                requested_model_id,
+                response_format=response_format if is_final_turn else None,
+                on_finish_reason=on_finish_reason if is_final_turn else None,
+                preferred_proxy=preferred_proxy,
+                on_proxy_used=on_proxy_used,
+            )
+
+        return self._run_chunked_api_turns(
+            model_id_or_alias=requested_model_id or web_model,
+            openai_messages=effective_messages,
+            on_delta=on_delta,
+            single_turn_fn=_single_pollinations_turn,
             on_reasoning=on_reasoning,
-            max_tokens=max_tokens,
-            on_finish_reason=on_finish_reason,
-            preferred_proxy=preferred_proxy,
-            on_proxy_used=on_proxy_used,
-            reasoning_effort=reasoning_effort,
-        ):
-            return True
-
-        if tools:
-            return False
-
-        return self._try_pollinations_root_endpoint(
-            target_upstream,
-            effective_messages,
-            on_delta,
-            requested_model_id,
-            response_format=response_format,
-            on_finish_reason=on_finish_reason,
-            preferred_proxy=preferred_proxy,
-            on_proxy_used=on_proxy_used,
         )
 
     def stream_from_gemini(
@@ -523,6 +648,101 @@ class LlmProviderService:
             with _ACTIVE_BROWSER_SESSIONS_LOCK:
                 session_was_active = conv_id in _ACTIVE_BROWSER_SESSIONS
 
+            proxy_network_failures = 0
+            last_requires_auth = False
+
+            def _is_proxy_network_error(msg: str) -> bool:
+                low = (msg or "").lower()
+                if "locator." in low:
+                    return False
+                return any(
+                    k in low
+                    for k in (
+                        "err_proxy_",
+                        "err_tunnel",
+                        "err_connection",
+                        "err_timed_out",
+                        "page.goto: timeout",
+                        "proxy",
+                        "net::err_",
+                    )
+                )
+
+            def _run_browser_attempt(
+                args_payload: Dict[str, Any],
+                suppress_delta: bool = False,
+            ) -> Tuple[Any, List[str]]:
+                live_chunks: List[str] = []
+                if not is_agentic_mode:
+                    def _live_delta_cb(chunk: str) -> None:
+                        if not suppress_delta:
+                            live_chunks.append(chunk)
+                            on_delta(chunk)
+
+                    def _live_status_cb(_stage: str, msg: str) -> None:
+                        if on_reasoning and msg:
+                            on_reasoning(f"⚡ {msg}\n")
+
+                    res_obj: Any = browser_tool_service.stream_browser_prompt_llm(
+                        raw_arguments=args_payload,
+                        conversation_id=conv_id,
+                        on_delta=_live_delta_cb,
+                        on_status=_live_status_cb,
+                    )
+                    return res_obj, live_chunks
+                raw_res = browser_tool_service.execute_browser_tool(
+                    tool_name="thinkport_browser_prompt_llm",
+                    raw_arguments=args_payload,
+                    conversation_id=conv_id,
+                )
+                return (json.loads(raw_res) if isinstance(raw_res, str) else raw_res), live_chunks
+
+            def _run_browser_prompt_chunks(
+                full_prompt: str,
+                base_args: Dict[str, Any],
+            ) -> Tuple[Any, List[str]]:
+                """
+                Modelin `max_prompt_chars` sınırı tanımlıysa uzun istemi parçalara böler;
+                ara parçaları aynı `conversation_id` üzerinden delta akışını bastırarak gönderir,
+                son parçada gerçek yanıtı akıtır.
+                """
+                chunks = MessageFormatterService.split_prompt_into_chunks(
+                    full_prompt,
+                    getattr(web_browser_model, "max_prompt_chars", None),
+                )
+                if len(chunks) <= 1:
+                    args_single = dict(base_args)
+                    args_single["text"] = chunks[0] if chunks else full_prompt
+                    return _run_browser_attempt(args_single, suppress_delta=False)
+
+                total_chunks = len(chunks)
+                gateway_logger.info(
+                    f"{web_browser_model.name} uzun istem parçalara ayrıldı: "
+                    f"{len(full_prompt)} karakter -> {total_chunks} parça "
+                    f"(limit={getattr(web_browser_model, 'max_prompt_chars', None)})"
+                )
+                last_candidate: Any = None
+                last_live_chunks: List[str] = []
+                for idx, chunk_text in enumerate(chunks, start=1):
+                    is_last = idx == total_chunks
+                    if on_reasoning:
+                        on_reasoning(
+                            f"📄 Uzun istem parçalanarak gönderiliyor ({idx}/{total_chunks})...\n"
+                        )
+                    chunk_args = dict(base_args)
+                    chunk_args["text"] = chunk_text
+                    # İlk parçadan sonra aynı tarayıcı sekmesinde (warm/active session) devam et;
+                    # ancak proxy hatası durumunda sonraki dış retry'da baştan başlanacaktır.
+                    cand, c_live = _run_browser_attempt(
+                        chunk_args,
+                        suppress_delta=not is_last,
+                    )
+                    last_candidate = cand
+                    last_live_chunks = c_live
+                    if not isinstance(cand, dict) or cand.get("error"):
+                        return cand, c_live
+                return last_candidate, last_live_chunks
+
             for attempt in range(1, total_attempts + 1):
                 # Proxy retry durumunda önceki sekme kapatıldığı için tam bağlamı yeniden enjekte et
                 use_active_session = session_was_active and attempt == 1
@@ -545,7 +765,6 @@ class LlmProviderService:
 
                 tool_args: Dict[str, Any] = {
                     "url": target_url,
-                    "text": user_prompt,
                     "use_proxy": web_browser_model.use_proxy,
                 }
                 if next_proxy_override:
@@ -553,29 +772,7 @@ class LlmProviderService:
                 if exclude_proxy_ids:
                     tool_args["exclude_proxy_ids"] = list(exclude_proxy_ids)
 
-                streamed_live_chunks: List[str] = []
-                if not is_agentic_mode:
-                    def _live_delta_cb(chunk: str) -> None:
-                        streamed_live_chunks.append(chunk)
-                        on_delta(chunk)
-
-                    def _live_status_cb(_stage: str, msg: str) -> None:
-                        if on_reasoning and msg:
-                            on_reasoning(f"⚡ {msg}\n")
-
-                    candidate: Any = browser_tool_service.stream_browser_prompt_llm(
-                        raw_arguments=tool_args,
-                        conversation_id=conv_id,
-                        on_delta=_live_delta_cb,
-                        on_status=_live_status_cb,
-                    )
-                else:
-                    raw_res = browser_tool_service.execute_browser_tool(
-                        tool_name="thinkport_browser_prompt_llm",
-                        raw_arguments=tool_args,
-                        conversation_id=conv_id,
-                    )
-                    candidate = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
+                candidate, streamed_live_chunks = _run_browser_prompt_chunks(user_prompt, tool_args)
 
                 if isinstance(candidate, dict) and not candidate.get("error"):
                     parsed_res = candidate
@@ -592,6 +789,9 @@ class LlmProviderService:
                     if isinstance(candidate, dict)
                     else "Bilinmeyen tarayıcı hatası"
                 )
+                if _is_proxy_network_error(err_msg):
+                    proxy_network_failures += 1
+
                 failed_proxy_id = candidate.get("proxy_id") if isinstance(candidate, dict) else None
                 if failed_proxy_id and str(failed_proxy_id) not in exclude_proxy_ids:
                     exclude_proxy_ids.append(str(failed_proxy_id))
@@ -605,12 +805,75 @@ class LlmProviderService:
                     replacement_proxy if isinstance(replacement_proxy, dict) else None
                 )
                 requires_auth = bool(candidate.get("requires_auth")) if isinstance(candidate, dict) else False
+                last_requires_auth = requires_auth
 
                 gateway_logger.warning(
                     f"{web_browser_model.name} deneme {attempt}/{total_attempts} başarısız: {err_msg}"
                 )
-                if requires_auth or attempt >= total_attempts:
+                if requires_auth:
                     return False
+
+            # Katman 3 (Son Çare Direct Fallback): Tüm proxy denemeleri ağ/tünel hatasıyla düştüyse 1 kez doğrudan (proxysiz) dene
+            if (
+                not parsed_res
+                and web_browser_model.use_proxy
+                and settings.web_browser_direct_fallback
+                and not last_requires_auth
+                and proxy_network_failures > 0
+            ):
+                gateway_logger.warning(
+                    f"{web_browser_model.name} tüm proxy denemeleri ağ/tünel hatası verdi ({proxy_network_failures}/{total_attempts}); "
+                    f"doğrudan (proxysiz) son çare bağlantı deneniyor..."
+                )
+                if on_reasoning:
+                    on_reasoning("⚡ Proxy havuzu yanıt vermedi; doğrudan (proxysiz) son çare bağlantı kuruluyor...\n")
+
+                direct_prompt = build_browser_prompt(
+                    openai_messages=openai_messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    is_json_mode=is_json_mode,
+                    has_active_session=False,
+                )
+                direct_args: Dict[str, Any] = {
+                    "url": target_url,
+                    "use_proxy": False,
+                }
+                direct_candidate, direct_live_chunks = _run_browser_prompt_chunks(direct_prompt, direct_args)
+                if isinstance(direct_candidate, dict) and not direct_candidate.get("error"):
+                    parsed_res = direct_candidate
+                    parsed_res["_already_streamed_live"] = bool(direct_live_chunks)
+                    parsed_res["_used_direct_fallback"] = True
+                    with _ACTIVE_BROWSER_SESSIONS_LOCK:
+                        _ACTIVE_BROWSER_SESSIONS.add(conv_id)
+                else:
+                    direct_err = (
+                        str(direct_candidate.get("error"))
+                        if isinstance(direct_candidate, dict)
+                        else "Doğrudan bağlantı başarısız"
+                    )
+                    gateway_logger.warning(
+                        f"{web_browser_model.name} doğrudan (proxysiz) son çare denemesi de başarısız: {direct_err}"
+                    )
+
+            # Katman 3b (Resmi API Fallback): Tanımlı API anahtarı varsa ve web tarayıcı tamamen düştüyse devreye al
+            if not parsed_res and settings.web_browser_api_fallback and not last_requires_auth:
+                if web_browser_model.id == "chatgpt-web" and settings.external_openai_api_key.strip():
+                    gateway_logger.warning(
+                        f"{web_browser_model.name} erişilemedi; tanımlı harici OpenAI API anahtarına fallback yapılıyor."
+                    )
+                    if on_reasoning:
+                        on_reasoning("🔀 Sanal tarayıcı erişilemedi; tanımlı resmi API üzerinden devam ediliyor...\n")
+                    return self.stream_from_external_openai(
+                        model="gpt-4o",
+                        openai_messages=openai_messages,
+                        on_delta=on_delta,
+                        response_format=response_format,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        on_tool_calls=on_tool_calls,
+                        on_finish_reason=on_finish_reason,
+                    )
 
             if not parsed_res:
                 return False
@@ -771,6 +1034,115 @@ class LlmProviderService:
             gateway_logger.warning(f"{web_browser_model.name} Sanal Tarayıcı erişim hatası: {exc}")
 
         return False
+
+    def stream_from_external_openai(
+        self,
+        model: str,
+        openai_messages: List[Dict[str, Any]],
+        on_delta: Callable[[str], None],
+        response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Union[str, Dict[str, Any]]] = None,
+        on_tool_calls: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        on_finish_reason: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Tanımlı harici OpenAI uyumlu API uç noktasından (`EXTERNAL_OPENAI_API_KEY`) SSE akışı alır."""
+        api_key = settings.external_openai_api_key.strip()
+        if not api_key:
+            return False
+        base_url = (settings.external_openai_base_url.strip() or "https://api.openai.com/v1").rstrip("/")
+        api_url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+
+        def _single_external_openai_turn(
+            turn_messages: List[Dict[str, Any]],
+            turn_delta: Callable[[str], None],
+            is_final_turn: bool,
+        ) -> bool:
+            payload: Dict[str, Any] = {
+                "model": model,
+                "messages": turn_messages,
+                "stream": True,
+            }
+            if response_format and is_final_turn:
+                payload["response_format"] = response_format
+            if tools and is_final_turn:
+                payload["tools"] = tools
+                if tool_choice is not None:
+                    payload["tool_choice"] = tool_choice
+
+            try:
+                req = urllib.request.Request(
+                    api_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                        "User-Agent": "ThinkPort-ExternalOpenAI/1.0",
+                    },
+                    method="POST",
+                )
+                tool_calls_acc: Dict[int, Dict[str, Any]] = {}
+                finish_reason = "stop"
+                with urllib.request.urlopen(req, timeout=settings.web_gateway_timeout_sec) as resp:
+                    for line_bytes in resp:
+                        line = line_bytes.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            choice0 = choices[0]
+                            if choice0.get("finish_reason"):
+                                finish_reason = str(choice0["finish_reason"])
+                            delta = choice0.get("delta") or {}
+                            d_txt = delta.get("content")
+                            if d_txt:
+                                turn_delta(str(d_txt))
+                            if is_final_turn:
+                                for tc in delta.get("tool_calls") or []:
+                                    idx = int(tc.get("index", 0))
+                                    entry = tool_calls_acc.setdefault(
+                                        idx,
+                                        {
+                                            "id": tc.get("id") or f"call_ext_{int(time.time() * 1000)}_{idx}",
+                                            "type": "function",
+                                            "function": {"name": "", "arguments": ""},
+                                        },
+                                    )
+                                    if tc.get("id"):
+                                        entry["id"] = tc["id"]
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name"):
+                                        entry["function"]["name"] += str(fn["name"])
+                                    if fn.get("arguments"):
+                                        entry["function"]["arguments"] += str(fn["arguments"])
+                        except Exception:
+                            pass
+
+                if is_final_turn:
+                    if tool_calls_acc and on_tool_calls:
+                        ordered_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
+                        on_tool_calls(ordered_calls)
+                        finish_reason = "tool_calls"
+                    if on_finish_reason:
+                        on_finish_reason(finish_reason)
+                gateway_logger.info(f"Harici OpenAI API fallback akışı tamamlandı | model={model} | url={api_url}")
+                return True
+            except Exception as exc:
+                gateway_logger.warning(f"Harici OpenAI API fallback çağrısı başarısız ({api_url}): {exc}")
+                return False
+
+        return self._run_chunked_api_turns(
+            model_id_or_alias=model,
+            openai_messages=openai_messages,
+            on_delta=on_delta,
+            single_turn_fn=_single_external_openai_turn,
+        )
 
     def stream_from_chatgpt_web(
         self,

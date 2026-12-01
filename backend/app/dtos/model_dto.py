@@ -21,6 +21,7 @@ class ModelDefinitionDTO(BaseModel):
     web_model: Optional[str] = None
     fallback_local: Optional[str] = None
     image_model: Optional[str] = None
+    max_prompt_chars: Optional[int] = None
 
 
 class ModelItemResponseDTO(BaseModel):

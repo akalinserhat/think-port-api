@@ -294,8 +294,58 @@ def _normalize_single_call(
     return results
 
 
+def _repair_unescaped_json_quotes(raw: str) -> str:
+    """
+    Web LLM yanıtlarındaki JSON string değerlerinin içinde unutulan kaçırılmamış
+    çift tırnakları (örn. "metin "alıntı" devam") güvenli biçimde `\"` olarak onarır.
+    """
+    out: List[str] = []
+    in_string = False
+    escaped = False
+    n = len(raw)
+
+    for i, ch in enumerate(raw):
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            continue
+
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+
+        if ch == '"':
+            # Gerçek JSON string kapanışıysa ardından (boşluklar hariç) , } ] : veya EOF gelmelidir
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j >= n or raw[j] in (",", "}", "]", ":"):
+                in_string = False
+                out.append(ch)
+            else:
+                out.append('\\"')
+            continue
+
+        if ch == "\n":
+            out.append("\\n")
+            continue
+        if ch == "\r":
+            continue
+
+        out.append(ch)
+
+    return "".join(out)
+
+
 def _try_parse_json_candidate(raw: str) -> Any:
-    """Gelecek olası küçük biçim bozukluklarına (sondaki virgül vb.) dayanıklı JSON ayrıştırıcı."""
+    """Gelecek olası küçük biçim bozukluklarına (sondaki virgül, kaçırılmamış tırnak vb.) dayanıklı JSON ayrıştırıcı."""
     cleaned = raw.strip()
     if not cleaned:
         return None
@@ -303,15 +353,21 @@ def _try_parse_json_candidate(raw: str) -> Any:
     fence_m = _JSON_FENCE_RE.search(cleaned)
     if fence_m:
         cleaned = fence_m.group(1).strip()
-    try:
-        return json.loads(cleaned)
-    except Exception:
-        # Sondaki fazla virgülleri temizleyip tekrar dene
-        fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
+
+    candidates = [
+        cleaned,
+        re.sub(r",\s*([}\]])", r"\1", cleaned),
+    ]
+    repaired = _repair_unescaped_json_quotes(cleaned)
+    candidates.append(repaired)
+    candidates.append(re.sub(r",\s*([}\]])", r"\1", repaired))
+
+    for cand in candidates:
         try:
-            return json.loads(fixed)
+            return json.loads(cand)
         except Exception:
-            return None
+            continue
+    return None
 
 
 def parse_tool_calls_from_text(

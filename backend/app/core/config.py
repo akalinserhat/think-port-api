@@ -26,6 +26,8 @@ class AppConfig:
     pollinations_host: str = "text.pollinations.ai"
     pollinations_timeout_sec: int = int(os.getenv("POLLINATIONS_TIMEOUT_SEC", "120"))
     web_gateway_timeout_sec: int = int(os.getenv("WEB_GATEWAY_TIMEOUT_SEC", "180"))
+    web_browser_direct_fallback: bool = os.getenv("WEB_BROWSER_DIRECT_FALLBACK", "true").lower() in ("1", "true", "yes")
+    web_browser_api_fallback: bool = os.getenv("WEB_BROWSER_API_FALLBACK", "true").lower() in ("1", "true", "yes")
     hf_flux_space_url: str = "https://black-forest-labs-flux-1-schnell.hf.space"
     stable_horde_base_url: str = "https://stablehorde.net/api/v2"
     max_extracted_document_chars: int = 60000

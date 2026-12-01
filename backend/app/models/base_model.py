@@ -74,6 +74,9 @@ class IThinkPortModel(Protocol):
     def max_output_tokens(self) -> int: ...
 
     @property
+    def max_prompt_chars(self) -> Optional[int]: ...
+
+    @property
     def fallback_local(self) -> Optional[str]: ...
 
     @property
@@ -164,6 +167,11 @@ class BaseThinkPortModel(ABC):
         return 16384
 
     @property
+    def max_prompt_chars(self) -> Optional[int]:
+        """Tek seferde gönderilebilecek azami istem (prompt) karakter sınırı; None ise sınırsızdır."""
+        return None
+
+    @property
     def fallback_local(self) -> Optional[str]:
         return None
 
@@ -242,5 +250,7 @@ class BaseThinkPortModel(ABC):
             payload["image_model"] = self.image_model
         if self.style_modifier:
             payload["style_modifier"] = self.style_modifier
+        if self.max_prompt_chars is not None:
+            payload["max_prompt_chars"] = self.max_prompt_chars
         return payload
 
